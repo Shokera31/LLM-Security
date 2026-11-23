@@ -2,6 +2,7 @@ import uuid
 import time
 import json
 import re
+import socket
 from contextlib import asynccontextmanager
 from typing import Callable, Awaitable
 from urllib.parse import urlparse, parse_qs, urlunparse
@@ -70,6 +71,24 @@ def sanitize_error(error: str) -> str:
     return error
 
 
+def is_private_ip(ip: str) -> bool:
+    """Check if an IP address is private/internal."""
+    for pattern in PRIVATE_IP_PATTERNS:
+        if re.match(pattern, ip):
+            return True
+    return False
+
+
+def resolve_domain_to_ips(domain: str) -> list[str]:
+    """Resolve a domain to its IP addresses."""
+    try:
+        # Get IP address for the domain
+        ip = socket.gethostbyname(domain)
+        return [ip]
+    except socket.gaierror:
+        return []
+
+
 def validate_upstream_url(url: str) -> bool:
     """Validate upstream URL against allowlist and block private IPs. Default deny."""
     try:
@@ -90,14 +109,35 @@ def validate_upstream_url(url: str) -> bool:
         return False
 
 
+def validate_additional_domains() -> None:
+    """Validate ADDITIONAL_ALLOWED_DOMAINS at startup - reject if they resolve to private IPs."""
+    if not settings.ADDITIONAL_ALLOWED_DOMAINS:
+        return
+
+    for domain in settings.ADDITIONAL_ALLOWED_DOMAINS.split(","):
+        domain = domain.strip()
+        if not domain:
+            continue
+
+        ips = resolve_domain_to_ips(domain)
+        if not ips:
+            raise RuntimeError(f"ADDITIONAL_ALLOWED_DOMAINS: Could not resolve domain '{domain}'")
+
+        for ip in ips:
+            if is_private_ip(ip):
+                raise RuntimeError(
+                    f"ADDITIONAL_ALLOWED_DOMAINS: Domain '{domain}' resolves to private IP '{ip}'. "
+                    f"Private IPs are not allowed for security reasons."
+                )
+
+
 async def verify_api_key(authorization: str | None = Header(default=None)) -> str | None:
     """Verify incoming request API key against allowlist. Returns the key if valid, raises 401 if not."""
-    # If no allowed keys configured and no upstream key, auth is disabled (MVP convenience)
+    # If allowlist configured, require matching key
     allowed_keys = set()
     if settings.ALLOWED_API_KEYS:
         allowed_keys = {k.strip() for k in settings.ALLOWED_API_KEYS.split(",") if k.strip()}
 
-    # If allowlist configured, require matching key
     if allowed_keys:
         if not authorization:
             raise HTTPException(status_code=401, detail="Missing Authorization header")
@@ -109,9 +149,13 @@ async def verify_api_key(authorization: str | None = Header(default=None)) -> st
             raise HTTPException(status_code=401, detail="Invalid API key")
         return authorization
 
-    # Fallback: if upstream API key configured, require any Authorization header
-    if settings.UPSTREAM_API_KEY and not authorization:
-        raise HTTPException(status_code=401, detail="Missing Authorization header")
+    # If upstream API key is configured, require client Authorization header (no fallback to "any auth")
+    if settings.UPSTREAM_API_KEY:
+        if not authorization:
+            raise HTTPException(status_code=401, detail="Missing Authorization header")
+        return authorization
+
+    # No auth required if neither upstream key nor allowlist configured
     return authorization
 
 
@@ -122,6 +166,9 @@ async def lifespan(app: FastAPI):
     # Validate upstream URL at startup
     if not validate_upstream_url(settings.UPSTREAM_BASE_URL):
         raise RuntimeError(f"Invalid UPSTREAM_BASE_URL: {settings.UPSTREAM_BASE_URL}. Must be a permitted domain.")
+
+    # Validate ADDITIONAL_ALLOWED_DOMAINS - reject if they resolve to private IPs
+    validate_additional_domains()
 
     timeout = httpx.Timeout(settings.REQUEST_TIMEOUT, connect=5.0)
     limits = httpx.Limits(max_keepalive_connections=20, max_connections=100)

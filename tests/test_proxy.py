@@ -29,7 +29,7 @@ def test_chat_completions_forwards_request(client):
         return_value=httpx.Response(200, json={"id": "chatcmpl-123", "object": "chat.completion", "choices": [{"message": {"role": "assistant", "content": "Hello!"}}]})
     )
     payload = {"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}]}
-    resp = client.post("/v1/chat/completions", json=payload)
+    resp = client.post("/v1/chat/completions", json=payload, headers={"Authorization": "Bearer sk-client-key"})
     assert resp.status_code == 200
     assert "X-Request-ID" in resp.headers
     assert route.called
@@ -42,7 +42,7 @@ def test_chat_completions_streaming(client):
         return_value=httpx.Response(200, text=sse_data, headers={"Content-Type": "text/event-stream"})
     )
     payload = {"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}], "stream": True}
-    resp = client.post("/v1/chat/completions", json=payload)
+    resp = client.post("/v1/chat/completions", json=payload, headers={"Authorization": "Bearer sk-client-key"})
     assert resp.status_code == 200
     assert resp.headers["Content-Type"] == "text/event-stream"
     assert "Hello" in resp.text
@@ -52,6 +52,6 @@ def test_chat_completions_streaming(client):
 def test_upstream_timeout_returns_504(client):
     route = respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=httpx.TimeoutException("timeout"))
     payload = {"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}]}
-    resp = client.post("/v1/chat/completions", json=payload)
+    resp = client.post("/v1/chat/completions", json=payload, headers={"Authorization": "Bearer sk-client-key"})
     assert resp.status_code == 504
     assert resp.json()["detail"] == "Gateway Timeout"

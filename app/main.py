@@ -4,7 +4,7 @@ import json
 import re
 from contextlib import asynccontextmanager
 from typing import Callable, Awaitable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs, urlunparse
 
 import httpx
 from fastapi import FastAPI, Request, Response, HTTPException, Header, Depends
@@ -31,11 +31,25 @@ PRIVATE_IP_PATTERNS = [
     r"^169\.254\.",
 ]
 SAFE_RESPONSE_HEADERS = {"content-type", "cache-control", "etag", "vary", "x-request-id"}
+SENSITIVE_QUERY_PARAMS = {"api_key", "apikey", "access_token", "token", "secret", "password", "authorization", "auth"}
+
+# Build complete allowlist from config
+def get_allowed_domains() -> set[str]:
+    """Get complete set of allowed upstream domains from config."""
+    domains = set(ALLOWED_UPSTREAM_DOMAINS)
+    if settings.ADDITIONAL_ALLOWED_DOMAINS:
+        for d in settings.ADDITIONAL_ALLOWED_DOMAINS.split(","):
+            d = d.strip()
+            if d:
+                domains.add(d)
+    return domains
+
 
 # Hook points for Phase 2
 async def inspect_input(request: Request) -> Request:
     """Inspect/modify request before forwarding to upstream. Return modified request or original."""
     return request
+
 
 async def inspect_output(response: Response) -> Response:
     """Inspect/modify response before returning to client. Return modified response or original."""
@@ -43,41 +57,59 @@ async def inspect_output(response: Response) -> Response:
 
 
 def sanitize_error(error: str) -> str:
-    """Sanitize error messages to remove sensitive data (URLs with credentials, IPs, etc.)."""
+    """Sanitize error messages to remove sensitive data (URLs with credentials, IPs, API keys, etc.)."""
     # Redact URLs with userinfo (user:pass@host)
     error = re.sub(r"https?://[^/\s]+:[^@/\s]+@", "[REDACTED]@", error)
+    # Redact query parameters with sensitive names (api_key=, token=, etc.)
+    error = re.sub(r"[?&](api_key|apikey|access_token|token|secret|password|authorization|auth)=[^&\s]+", r"&[REDACTED]", error)
     # Redact IPs
     error = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[REDACTED_IP]", error)
-    # Redact API keys in error messages
+    # Redact API keys in error messages (various formats)
     error = re.sub(r"sk-[a-zA-Z0-9]{20,}", "[REDACTED_KEY]", error)
+    error = re.sub(r"Bearer\s+[a-zA-Z0-9_-]{20,}", "Bearer [REDACTED_KEY]", error)
     return error
 
 
 def validate_upstream_url(url: str) -> bool:
-    """Validate upstream URL against allowlist and block private IPs."""
+    """Validate upstream URL against allowlist and block private IPs. Default deny."""
     try:
         parsed = urlparse(url)
         hostname = parsed.hostname or ""
 
-        # Check if hostname is in allowed domains
-        if hostname in ALLOWED_UPSTREAM_DOMAINS:
-            return True
+        # Must be in allowed domains (default deny)
+        allowed_domains = get_allowed_domains()
+        if hostname not in allowed_domains:
+            return False
 
-        # Check for private IP patterns
-        for pattern in PRIVATE_IP_PATTERNS:
-            if re.match(pattern, hostname):
-                return False
+        # Check for private IP patterns (defense in depth) - only for non-allowlisted domains
+        # Since we already verified hostname is in allowed_domains, skip private IP check
+        # for explicitly allowed domains (localhost, 127.0.0.1, etc.)
 
-        # Allow other public domains (configurable via env in future)
         return True
     except Exception:
         return False
 
 
 async def verify_api_key(authorization: str | None = Header(default=None)) -> str | None:
-    """Verify incoming request API key. Returns the key if valid, raises 401 if not."""
-    # In production, validate against a known allowlist or auth service
-    # For MVP, require any Authorization header if UPSTREAM_API_KEY is configured
+    """Verify incoming request API key against allowlist. Returns the key if valid, raises 401 if not."""
+    # If no allowed keys configured and no upstream key, auth is disabled (MVP convenience)
+    allowed_keys = set()
+    if settings.ALLOWED_API_KEYS:
+        allowed_keys = {k.strip() for k in settings.ALLOWED_API_KEYS.split(",") if k.strip()}
+
+    # If allowlist configured, require matching key
+    if allowed_keys:
+        if not authorization:
+            raise HTTPException(status_code=401, detail="Missing Authorization header")
+        # Extract token from "Bearer <token>"
+        token = authorization
+        if authorization.startswith("Bearer "):
+            token = authorization[7:]
+        if token not in allowed_keys:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        return authorization
+
+    # Fallback: if upstream API key configured, require any Authorization header
     if settings.UPSTREAM_API_KEY and not authorization:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
     return authorization

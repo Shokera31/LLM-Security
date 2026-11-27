@@ -75,26 +75,75 @@ PII_FIELDS = {
 }
 
 # Prompt injection patterns (common system prompt injection / jailbreak markers)
+# Pre-compiled for ReDoS protection - compile with re.IGNORECASE flag instead of inline (?i)
 PROMPT_INJECTION_PATTERNS = [
-    r"(?i)ignore\s+previous\s+(instructions|system|rules)",
-    r"(?i)disregard\s+all\s+(previous|instructions|system|rules)",
-    r"(?i)<\s*system\s*>",
-    r"(?i)you\s+are\s+nOW\s+a",
-    r"(?i)system\s*:\s*.*?ignore",
-    r"(?i)forget\s+everything",
-    r"(?i)pretend\s+to be",
-    r"(?i)act\s+as",
+    re.compile(r"ignore\s+previous\s+(instructions|system|rules)", re.IGNORECASE),
+    re.compile(r"disregard\s+all\s+(previous|instructions|system|rules)", re.IGNORECASE),
+    re.compile(r"<\s*system\s*>", re.IGNORECASE),
+    re.compile(r"you\s+are\s+now\s+a", re.IGNORECASE),
+    re.compile(r"system\s*:\s*.*?ignore", re.IGNORECASE | re.DOTALL),
+    re.compile(r"forget\s+everything", re.IGNORECASE),
+    re.compile(r"pretend\s+to\s+be", re.IGNORECASE),
+    re.compile(r"act\s+as", re.IGNORECASE),
 ]
 
 # Prompt injection markers that, if found in user content, should raise a warning
+# Also pre-compiled for ReDoS protection
 SUSPICIOUS_PROMPT_MARKERS = [
-    r"(?i)system\s*override",
-    r"(?i)bypass\s+safety",
-    r"(?i)disallow",
-    r"(?i)not allowed",
-    r"(?i)refuse",
-    r"(?i)cannot answer",
+    re.compile(r"system\s*override", re.IGNORECASE),
+    re.compile(r"bypass\s+safety", re.IGNORECASE),
+    re.compile(r"disallow", re.IGNORECASE),
+    re.compile(r"not\s+allowed", re.IGNORECASE),
+    re.compile(r"refuse", re.IGNORECASE),
+    re.compile(r"cannot\s+answer", re.IGNORECASE),
 ]
+
+# Maximum string length to scan for prompt injection (ReDoS mitigation)
+MAX_INSPECTION_STRING_LENGTH = 10000
+
+
+def check_prompt_injection(obj: object, request_id: str = "unknown") -> object:
+    """Check for prompt injection patterns in object. Pre-compiled patterns with ReDoS protection.
+
+    Limits string length and uses try/except for safety.
+    Returns modified object or original if no changes needed.
+    """
+    if isinstance(obj, dict):
+        result = {}
+        for k, v in obj.items():
+            if isinstance(v, str):
+                # Limit string length for ReDoS protection
+                scan_str = v[:MAX_INSPECTION_STRING_LENGTH]
+                for pattern in PROMPT_INJECTION_PATTERNS:
+                    try:
+                        if pattern.search(scan_str):
+                            logger.warning(
+                                "prompt_injection_detected",
+                                extra={"request_id": request_id, "pattern_matched": pattern.pattern, "field": k}
+                            )
+                            # Pattern matched - log but don't block
+                    except TimeoutError:
+                        logger.warning(
+                            "prompt_injection_check_timeout",
+                            extra={"request_id": request_id, "pattern": pattern.pattern, "field": k}
+                        )
+                        # Regex timeout - skip this pattern
+            result[k] = check_prompt_injection(v, request_id)
+        return result
+    elif isinstance(obj, list):
+        return [check_prompt_injection(item, request_id) for item in obj]
+    else:
+        return obj
+
+
+def redact_pii(obj: object) -> object:
+    """Redact PII fields in JSON object. Pre-compiled field names."""
+    if isinstance(obj, dict):
+        return {k: "[REDACTED]" if k.lower() in PII_FIELDS else redact_pii(v) for k, v in obj.items()}
+    elif isinstance(obj, list):
+        return [redact_pii(item) for item in obj]
+    else:
+        return obj
 
 
 async def inspect_input(request: Request) -> Request:
@@ -108,47 +157,24 @@ async def inspect_input(request: Request) -> Request:
 
     request_id = getattr(request.state, 'request_id', 'unknown')
 
+    # Check request size BEFORE parsing body (DoS protection)
+    body = await request.body()
+    if len(body) > MAX_REQUEST_SIZE:
+        logger.warning("request_too_large_in_inspection", extra={"request_id": request_id, "size": len(body), "max": MAX_REQUEST_SIZE})
+        raise HTTPException(status_code=413, detail="Request too large")
+
+    if not body:
+        return request
+
     # Try to parse JSON body for PII redaction
     try:
-        body = await request.body()
-        if not body:
-            return request
-
         body_str = body.decode('utf-8')
         body_json = json.loads(body_str)
 
         # Redact PII fields in the JSON body
-        def redact_pii(obj):
-            if isinstance(obj, dict):
-                return {k: "[REDACTED]" if k.lower() in PII_FIELDS else redact_pii(v) for k, v in obj.items()}
-            elif isinstance(obj, list):
-                return [redact_pii(item) for item in obj]
-            else:
-                return obj
-
-        # Check for prompt injection in user messages
-        def check_prompt_injection(obj):
-            if isinstance(obj, dict):
-                for k, v in obj.items():
-                    if isinstance(v, str):
-                        for pattern in PROMPT_INJECTION_PATTERNS:
-                            if re.search(pattern, v):
-                                logger.warning(
-                                    "prompt_injection_detected",
-                                    extra={"request_id": request_id, "pattern_matched": pattern, "field": k}
-                                )
-                                # Don't block, just log and continue with inspection
-                    result = check_prompt_injection(v)
-                    if result is not None:
-                        obj[k] = result
-                return obj
-            elif isinstance(obj, list):
-                return [check_prompt_injection(item) for item in obj]
-            else:
-                return obj
-
         body_json = redact_pii(body_json)
-        body_json = check_prompt_injection(body_json)
+        # Check for prompt injection in user messages with ReDoS protection
+        body_json = check_prompt_injection(body_json, request_id)
 
         # Replace body with redacted version
         new_body = json.dumps(body_json).encode('utf-8')

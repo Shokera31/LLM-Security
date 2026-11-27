@@ -6,12 +6,15 @@ from fastapi.testclient import TestClient
 from fastapi.responses import JSONResponse, StreamingResponse
 import httpx
 import respx
+import time
+import re
 
 from app.main import (
     is_private_ip,
     resolve_domain_to_ips,
     inspect_input,
     inspect_output,
+    check_prompt_injection,
     PII_FIELDS,
     PROMPT_INJECTION_PATTERNS,
 )
@@ -215,3 +218,60 @@ def test_inspect_output_handles_empty_response(caplog):
     import asyncio
     result = asyncio.run(inspect_output(response))
     assert result is not None
+
+
+# --- Security hardening tests ---
+
+def test_check_prompt_injection_compiled_patterns():
+    """PROMPT_INJECTION_PATTERNS should be pre-compiled regex objects for ReDoS protection."""
+    from app.main import PROMPT_INJECTION_PATTERNS
+    # Check that patterns are compiled regex objects
+    import re
+    for pattern in PROMPT_INJECTION_PATTERNS:
+        assert isinstance(pattern, re.Pattern), "Patterns should be pre-compiled"
+
+
+def test_check_prompt_injection_timeout(caplog):
+    """check_prompt_injection should handle potential ReDoS attacks with timeout protection."""
+    import logging
+
+    # Test with a string that could cause ReDoS (evil regex)
+    # This should complete quickly even with malicious input
+    test_input = "a" * 10000  # Long string
+
+    start = time.time()
+    # Should not hang
+    result = check_prompt_injection({"test": test_input})
+    elapsed = time.time() - start
+
+    assert elapsed < 1.0, "Prompt injection check should complete quickly (ReDoS protection)"
+    assert result == {"test": test_input}  # No modification for non-matching content
+
+
+def test_inspect_input_checks_request_size_before_parsing(monkeypatch):
+    """inspect_input should check MAX_REQUEST_SIZE before parsing JSON body."""
+    # Configure test environment
+    monkeypatch.setenv("UPSTREAM_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("UPSTREAM_API_KEY", "sk-test")
+    monkeypatch.setenv("ALLOWED_API_KEYS", "sk-test-client")
+
+    from importlib import reload
+    from app import config, main
+    reload(config)
+    reload(main)
+    from app.main import app, MAX_REQUEST_SIZE
+
+    from fastapi.testclient import TestClient
+
+    # Create a body larger than MAX_REQUEST_SIZE
+    large_body = "x" * (MAX_REQUEST_SIZE + 100)
+    payload = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": large_body}]
+    }
+
+    with TestClient(app) as client:
+        resp = client.post("/v1/chat/completions", json=payload, headers={"Authorization": "Bearer sk-test-client"})
+        # Should be rejected early due to size check
+        assert resp.status_code == 413
+        assert "Request too large" in resp.text

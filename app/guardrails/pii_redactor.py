@@ -70,6 +70,9 @@ class PIIRedactor:
             "credit_card": "CREDIT_CARD",
             "cc": "CREDIT_CARD",
             "aws_key": "AWS_KEY",
+            # nosec B105: github_token is an intentional entity mapping key for PII detection,
+            # not a real credential or password. Used to identify GitHub API tokens in request
+            # bodies for reversible tokenization.
             "github_token": "GITHUB_TOKEN",
             "private_key": "PRIVATE_KEY",
             "api_key": "API_KEY",

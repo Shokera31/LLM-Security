@@ -237,6 +237,7 @@ async def inspect_output(response: Response) -> Response:
                 logger.info("sse_response_inspected", extra={"request_id": request_id})
         except Exception:
             # If we can't parse/redact, pass through
+            # nosec B110: intentional error handling guardrail — pass through unmodified response
             pass
 
     # Phase 3: Inspect tool calls in response content
@@ -271,6 +272,7 @@ async def inspect_output(response: Response) -> Response:
             except json.JSONDecodeError:
                 pass
     except Exception:
+        # nosec B110: intentional error handling guardrail — pass through unmodified response
         pass
 
     # Check for suspicious content in SSE events

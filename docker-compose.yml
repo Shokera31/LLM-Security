@@ -1,0 +1,33 @@
+services:
+  llm-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - UPSTREAM_BASE_URL=http://ollama:11434
+      - ADDITIONAL_ALLOWED_DOMAINS=localhost,127.0.0.1,host.docker.internal
+    depends_on:
+      ollama:
+        condition: service_healthy
+    volumes:
+      - .:/app:ro
+
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    environment:
+      - OLLAMA_HOST=0.0.0.0
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+    volumes:
+      - ollama_models:/root/.ollama
+
+volumes:
+  ollama_models:

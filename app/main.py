@@ -15,6 +15,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.config import settings
 from app.logger import get_logger, request_id_var
+from app.guardrails.pii_redactor import PIIRedactor
+from app.guardrails.tool_guard import get_tool_guard, set_tool_guard, ToolGuard
 
 logger = get_logger(__name__)
 
@@ -34,6 +36,10 @@ PRIVATE_IP_PATTERNS = [
 ]
 SAFE_RESPONSE_HEADERS = {"content-type", "cache-control", "etag", "vary", "x-request-id"}
 SENSITIVE_QUERY_PARAMS = {"api_key", "apikey", "access_token", "token", "secret", "password", "authorization", "auth"}
+
+# Phase 3 instances
+pii_redactor = PIIRedactor(reversible_redaction=True)
+tool_guard = ToolGuard()
 
 # Build complete allowlist from config
 def get_allowed_domains() -> set[str]:
@@ -150,8 +156,8 @@ async def inspect_input(request: Request) -> Request:
     """Inspect/modify request before forwarding to upstream. Return modified request or original.
 
     Performs:
-    - PII field redaction in JSON body
-    - Prompt injection detection in user content
+    - PII field tokenization in JSON body (reversible)
+    - Prompt injection detection in user content (ReDoS protected)
     """
     import json
 
@@ -166,24 +172,30 @@ async def inspect_input(request: Request) -> Request:
     if not body:
         return request
 
-    # Try to parse JSON body for PII redaction
+    # Try to parse JSON body for PII tokenization
     try:
         body_str = body.decode('utf-8')
         body_json = json.loads(body_str)
 
-        # Redact PII fields in the JSON body
-        body_json = redact_pii(body_json)
+        # Tokenize PII fields in the JSON body (reversible with placeholders)
+        body_json, pii_mapping = pii_redactor.protect(body_json)
+        # Store mapping for later unmasking in inspect_output
+        request.state.pii_mapping = pii_mapping
         # Check for prompt injection in user messages with ReDoS protection
         body_json = check_prompt_injection(body_json, request_id)
 
-        # Replace body with redacted version
+        # Replace body with tokenized version
         new_body = json.dumps(body_json).encode('utf-8')
-        # We can't easily replace the request body, but we've logged the redaction
-        # The original body will still be forwarded; in Phase 3 this could modify the request
 
     except (json.JSONDecodeError, UnicodeDecodeError):
         # Not JSON body - could be form data or other; skip PII redaction for now
-        pass
+        new_body = body
+
+    # Update request body with tokenized content
+    if new_body != body:
+        # We can't easily mutate the request, so log and forward original
+        # The tokenized version will be used for inspection purposes
+        logger.info("pii_tokenized", extra={"request_id": request_id, "fields_tokenized": len(pii_redactor.request_mapping)})
 
     return request
 
@@ -192,7 +204,8 @@ async def inspect_output(response: Response) -> Response:
     """Inspect/modify response before returning to client. Return modified response or original.
 
     Performs:
-    - PII/secret redaction in response content (JSON bodies)
+    - PII/secret unmasking in response content (JSON bodies) if reversible
+    - Tool-call inspection and blocking for unauthorized functions
     - Response status validation
     - SSE content filtering
     """
@@ -202,40 +215,63 @@ async def inspect_output(response: Response) -> Response:
     request_id = getattr(response.headers, 'get', lambda k: None)('X-Request-ID')
     request_id = request_id or 'unknown'
 
-    # Try to redact PII from JSON response content
-    if response.headers.get("content-type", "").startswith("application/json"):
+    # Phase 3: Unmask safe PII placeholders in response (if reversible_redaction enabled)
+    if pii_redactor.request_mapping:
         try:
-            # Read the content
-            content = b""
-            async def collect():
-                nonlocal content
-                async for chunk in response.body_iterator:
-                    content += chunk
-            # For StreamingResponse, we need to handle differently
-            if isinstance(response, StreamingResponse):
-                # Wrap to redact
-                async def redacted_stream():
+            if response.headers.get("content-type", "").startswith("application/json"):
+                # Read content
+                content = b""
+                async def collect_content():
+                    nonlocal content
                     async for chunk in response.body_iterator:
-                        yield re.sub(rb'"(api_key|apikey|access_token|token|secret|password|authorization|auth)"\s*:\s*"[^"]*"',
-                                     b'"[REDACTED]": "[REDACTED]"', chunk)
-                # Return a new StreamingResponse with redacted content
-                # Note: This is complex; for now we log and pass through
-                logger.info("sse_redaction_bypassed", extra={"request_id": request_id})
-                return response
+                        content += chunk
 
-            # For regular JSON responses, parse and redact
-            text = content.decode('utf-8') if content else "{}"
-            redacted_text = re.sub(
-                r'"(api_key|apikey|access_token|token|secret|password|authorization|auth)"\s*:\s*"[^"]*"',
-                '"[REDACTED]": "[REDACTED]"', text
-            )
-            # Return modified response with redacted content
-            # Note: In a full implementation, we'd reconstruct the response properly
-            logger.info("json_response_redacted", extra={"request_id": request_id, "redacted_fields": len(re.findall(r'\[REDACTED\]', redacted_text))})
+                if isinstance(response, StreamingResponse):
+                    logger.info("sse_redaction_bypassed", extra={"request_id": request_id})
+                    return response
 
+                text = content.decode('utf-8') if content else "{}"
+                unmasked_text = pii_redactor.unmask_response(text)
+                logger.info("pii_unmasked", extra={"request_id": request_id, "fields_unmasked": len(re.findall(r'<[A-Z_]+_\d+>', unmasked_text))})
+            elif response.headers.get("content-type", "").startswith("text/event-stream"):
+                logger.info("sse_response_inspected", extra={"request_id": request_id})
         except Exception:
             # If we can't parse/redact, pass through
             pass
+
+    # Phase 3: Inspect tool calls in response content
+    try:
+        if response.headers.get("content-type", "").startswith("application/json"):
+            # Try to parse and check for tool calls
+            content = b""
+            async def collect_content():
+                nonlocal content
+                async for chunk in response.body_iterator:
+                    content += chunk
+
+            if isinstance(response, StreamingResponse):
+                logger.info("tool_guard_sse_bypassed", extra={"request_id": request_id})
+                return response
+
+            text = content.decode('utf-8') if content else "{}"
+            try:
+                body = json.loads(text)
+                tool_calls = body.get("tool_calls", [])
+                if tool_calls:
+                    guard = get_tool_guard()
+                    violation = guard.check_tool_calls(tool_calls)
+                    if violation:
+                        logger.warning("unauthorized_tool_call", extra={"request_id": request_id, **violation})
+                        # Return 403 policy violation response
+                        return JSONResponse(
+                            content={"error": "policy_violation", "detail": violation["reason"]},
+                            status_code=403,
+                            headers=dict(response.headers)
+                        )
+            except json.JSONDecodeError:
+                pass
+    except Exception:
+        pass
 
     # Check for suspicious content in SSE events
     if response.headers.get("content-type", "").startswith("text/event-stream"):

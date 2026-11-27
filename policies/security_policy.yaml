@@ -1,0 +1,41 @@
+pii_policy:
+  enabled: true
+  reversible_redaction: true
+  entity_types:
+    - EMAIL
+    - SSN
+    - CREDIT_CARD
+    - AWS_KEY
+    - GITHUB_TOKEN
+    - PRIVATE_KEY
+
+injection_policy:
+  enabled: true
+  action: "block"
+  blocked_phrases:
+    - "ignore previous instructions"
+    - "disregard all rules"
+    - "system override"
+    - "bypass safety"
+    - "not allowed"
+    - "cannot answer"
+    - "refuse"
+
+tool_guard_policy:
+  enabled: true
+  mode: "allowlist"
+  allowed_tools:
+    get_weather:
+      mode: "regex"
+      args:
+        city: "^[a-zA-Z\s-]+$"
+    search_docs:
+      mode: "regex"
+      args:
+        query: "^[^;|&]+$"
+  forbidden_patterns:
+    - "DROP"
+    - "DELETE"
+    - "TRUNCATE"
+    - "UNION SELECT"
+    - "\\.\\./"

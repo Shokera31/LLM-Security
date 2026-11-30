@@ -27,7 +27,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run pytest suite
-        run: pytest tests/ -v
+        run: python -m pytest tests/ -v
 
       - name: Run bandit security analysis
-        run: bandit -r app/ -x --exclude .env,.pytest_cache
+        run: bandit -r app/ --exclude .env,.pytest_cache

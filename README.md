@@ -1,5 +1,7 @@
 # LLM Security Reverse Proxy
 
+![CI](https://github.com/Shokera31/LLM-Security/actions/workflows/ci.yml/badge.svg)
+
 A FastAPI-based reverse proxy for LLM APIs with security guardrails for PII redaction, prompt injection detection, tool-call allowlisting, and SSRF protection.
 
 ## Overview & OWASP LLM Top 10 Threat Model
